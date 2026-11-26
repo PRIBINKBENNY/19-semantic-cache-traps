@@ -3,10 +3,20 @@
 **Semantic caches make LLM apps cheaper by reusing answers to "similar" questions. This repo measures how often they serve the
 wrong answer, and how to stop it.**
 
+![Similar questions, different answers](docs/traps.png)
+
 "Convert 5 km to miles" and "Convert 5 miles to km" are 0.97 similar to an embedding model. A cache that serves the first answer
 to the second question is confidently wrong. This repo builds a benchmark of exactly these near-misses.
 
-**Status: v0.2, slot verifier.**
+## Iterations
+
+| version | what changed | headline result (bge-small) |
+|---|---|---|
+| [v0.1](../../tree/v0.1) | near-miss benchmark: 50 cached questions, 100 paraphrases, 100 near-misses; threshold sweep, 3 embedders | **no threshold is safe**: at 0.85, 98% hits but 62% of near-misses get a wrong answer |
+| [v0.2](../../tree/v0.2) | slot verifier (numbers, entities, direction, contrast classes), designed on dev, tested on held-out half | wrong answers 64% → 26% on unseen questions |
+| [v0.3](../../tree/v0.3) | duplicate-question cross-encoder as a judge; four policies with thresholds chosen on dev | slots + judge: **56% hits, 6% wrong** on unseen questions, dangerous swaps caught |
+
+**Status: v0.3.**
 
 ## The benchmark
 
@@ -77,3 +87,52 @@ test half shows why: the differences are about *meaning*, not slots.
 
 A list of rules can't anticipate every pair of words that matter. v0.3 adds a model that judges *whether two questions ask the
 same thing*.
+
+## v0.3: a judge that reads both questions
+
+![Similarity overlap](docs/overlap.png)
+
+[`judge.py`](semcache/judge.py) uses `cross-encoder/quora-distilroberta-base`, a model trained on Quora's duplicate-question pairs.
+It reads the new question and the cached one *together* and returns P(same question). It's slower than a dot product
+(11 ms per pair on CPU), so it only runs on the single nearest candidate.
+
+The judge and the rules fail in **opposite** places:
+
+| pair | slots | judge |
+|---|---|---|
+| 5 miles → km vs 5 km → miles | ✅ catches the direction | ❌ 0.98 "same" |
+| ibuprofen vs paracetamol max dose | ❌ lowercase drug names aren't entities | ✅ 0.000 |
+| "How many miles is 5 km?" vs "Convert 5 km to miles" | ✅ same | ❌ 0.001, a lost hit |
+
+So the best policy uses both. Thresholds chosen on the **dev** half with a cost-aware objective (one wrong answer is as bad as
+five missed hits), then scored on the **test** half:
+
+| policy | chosen on dev | test: hits | test: wrong answers |
+|---|---|---|---|
+| cosine | t=0.95 | 40% | 4% |
+| + slots | t=0.85 | 82% | 26% |
+| + judge | t=0.8, p=0.3 | 58% | 6% |
+| + slots + judge | t=0.75, p=0.1 | 56% | 6% |
+
+![Frontier](docs/frontier.png)
+
+**Reading this honestly:**
+
+* With **slots + judge**, 3 of 50 unseen near-misses still get a cached answer: *causes* vs *symptoms* of dehydration, *vegan* vs
+  *vegetarian* pasta, *how long* vs *how much* shipping. None is a safety issue; the ibuprofen/paracetamol swap and every
+  direction/number trap are caught.
+* **Cosine alone at 0.95** looks fine on test (4% wrong) but had **20%** wrong on dev. With 50 near-misses per half, one
+  question moves the rate by 2 points, so single-threshold results are noisy and the dev/test gap is the real warning.
+* **The price is hits**: a safe cache answers about half of the genuine repeats instead of nearly all of them. For FAQ traffic
+  that's still a big saving; for anything medical or financial it's the only acceptable trade.
+
+**Practical recipe:** embed → nearest neighbour → slot check → duplicate judge → serve. Never serve on similarity alone.
+
+## Reproduce
+
+```bash
+python -m semcache.evaluate   # v0.1 threshold sweep
+python -m semcache.policies   # v0.3 policies, dev-chosen thresholds, test results
+python -m semcache.viz        # figures
+pytest -q
+```

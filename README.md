@@ -6,7 +6,7 @@ wrong answer, and how to stop it.**
 "Convert 5 km to miles" and "Convert 5 miles to km" are 0.97 similar to an embedding model. A cache that serves the first answer
 to the second question is confidently wrong. This repo builds a benchmark of exactly these near-misses.
 
-**Status: v0.1, the benchmark and the problem.**
+**Status: v0.2, slot verifier.**
 
 ## The benchmark
 
@@ -46,3 +46,34 @@ A cache serves the nearest stored question when cosine similarity ≥ a threshol
 pip install torch transformers scikit-learn
 python -m semcache.evaluate
 ```
+
+## v0.2: a slot verifier
+
+Before serving a cached answer, [`slots.py`](semcache/slots.py) checks the details that decide the answer: numbers (in order),
+capitalised names and codes, conversion direction ("how many miles is 5 km" is km→miles), and words from opposing classes
+(install/uninstall, adult/child, latest/oldest, pip/conda). Only a *substitution* counts as a conflict; paraphrases add and drop
+words all the time.
+
+**Discipline:** the rules were written looking only at the **dev** half (cached questions 0–24). The **test** half (25–49) was
+not looked at until the rules were frozen.
+
+Threshold 0.85:
+
+| embedder | split | cosine only: hits / wrong | + slots: hits / wrong |
+|---|---|---|---|
+| MiniLM-L6 | dev | 68% / 42% | 64% / **6%** |
+| MiniLM-L6 | test | 72% / 34% | 60% / **12%** |
+| bge-small | dev | 98% / 62% | 92% / **6%** |
+| bge-small | test | 98% / 64% | 82% / **26%** |
+
+The verifier removes most of the harm, but on unseen questions it generalises only partway (64% → 26%). What gets through on the
+test half shows why: the differences are about *meaning*, not slots.
+
+* "Is my flight BA142 **cancelled**?" served the answer for "… **delayed**?"
+* "What are the **causes** of dehydration?" served "… **symptoms** …"
+* "Recommend a **vegan** pasta recipe" served "… **vegetarian** …"
+* "Maximum daily dose of **ibuprofen** for adults" served the answer for **paracetamol**, a dangerous error, invisible to rules that
+  only know capitalised names.
+
+A list of rules can't anticipate every pair of words that matter. v0.3 adds a model that judges *whether two questions ask the
+same thing*.
